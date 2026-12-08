@@ -38,7 +38,14 @@ function _build_model(cfg, embedding, ins, outsize, loss)
 end
 
 _temperature(m::ModernNCAModel) = max(m.cfg.temperature, m.cfg.eps)
-_chunks(n::Int, chunk::Int) = Iterators.partition(1:n, chunk)
+
+# Chunk-major: `(rows, N)` becomes `(rows, chunk, N ÷ chunk)` plus a `(rows, N mod chunk)`
+# tail, so chunk loops index with one scalar and trace to a `stablehlo.while` under Reactant.
+function _stack(x::AbstractMatrix, chunk::Int)
+    n = fld(size(x, 2), chunk) * chunk
+    return reshape(x[:, 1:n], size(x, 1), chunk, :), x[:, (n + 1):end]
+end
+_stack(y::AbstractVector, chunk::Int) = _stack(reshape(y, 1, :), chunk)
 
 """
     _pairwise_dist(q, k, ϵ) -> Matrix
@@ -79,16 +86,16 @@ _target_layout(::Union{MSE,MAE,Huber,LogLoss}, y) = reshape(y, 1, :)
 _target_layout(::MLogLoss, y) = y
 
 """
-    _target_block(loss, y, idx, outsize)
+    _targets(loss, y, outsize)
 
-`(outsize, length(idx))` target block for keys `idx`.
+`(outsize, num_keys)` target block for a key block `y` in loss layout.
 """
-_target_block(::Union{MSE,MAE,Huber,LogLoss}, y, idx, _) = view(y, :, idx)
-_target_block(::MLogLoss, y, idx, n::Int) =
+_targets(::Union{MSE,MAE,Huber,LogLoss}, y, _) = y
+_targets(::MLogLoss, y, n::Int) =
     ((k, c) -> ifelse(k == c, 1.0f0, 0.0f0)).(
-        reshape(UInt32(1):UInt32(n), :, 1), reshape(view(y, idx), 1, :))
+        reshape(UInt32(1):UInt32(n), :, 1), reshape(y, 1, :))
 
-_target_block(m::ModernNCAModel, y, idx) = _target_block(m.loss, y, idx, m.outsize)
+_targets(m::ModernNCAModel, y) = _targets(m.loss, y, m.outsize)
 
 """
     _finalize(loss, p)
@@ -153,50 +160,47 @@ function _encode(m::ModernNCAModel, x, ps, st)
 end
 
 """
-    _encode_all(m, x, ps, st) -> Matrix
+    _encode_all(m, (x3, xt), ps, st) -> (z3, zt)
 
-Encode `x` `(ins, N)` chunk by chunk into a preallocated `(d_embedding, N)`.
+Encode chunk-major `x` chunk by chunk into `(d_embedding, chunk, k)` plus the tail.
 """
-function _encode_all(m::ModernNCAModel, x, ps, st)
-    n = size(x, 2)
-    z = similar(x, m.cfg.d_embedding, n)
-    for idx in _chunks(n, m.cfg.corpus_chunk_size)
-        z[:, idx] .= first(_encode(m, x[:, idx], ps, st))
+function _encode_all(m::ModernNCAModel, (x3, xt), ps, st)
+    d = m.cfg.d_embedding
+    z3 = similar(x3, d, size(x3, 2), size(x3, 3))
+    if size(x3, 3) > 0
+        @trace track_numbers = false for k in 1:size(x3, 3)
+            z3[:, :, k] = first(_encode(m, x3[:, :, k], ps, st))
+        end
     end
-    return z
+    zt = size(xt, 2) == 0 ? similar(xt, d, 0) : first(_encode(m, xt, ps, st))
+    return z3, zt
 end
 
 """
-    Corpus(x, y, info)
+    Corpus(x, y, z)
 
-The full reference set used as keys outside training: raw features `x`
-`(ins, N)` on device, targets `y` in loss layout, and a cached encoding `z`.
-`z` is (re)computed when `info[:nrounds]` differs from `encoded_at`: during
-`fit`, parameters change only in `fit_iter!`, which bumps `nrounds`, so the
-eval callback re-encodes once per round; during `infer`, `nrounds` is fixed,
-so the first batch encodes and every later batch reuses it. Marked as a
-Functors leaf so device moves of `(x, corpus)` batches leave the resident
-corpus alone.
+The full reference set used as keys outside training: chunk-major features `x`
+on device, targets `y` in loss layout, and their encoding `z`, refreshed by the
+eval callback once per round and fixed during `infer`. Marked as a Functors leaf
+so device moves of `(x, corpus)` batches leave the resident corpus alone.
 """
-mutable struct Corpus{X,Y,I}
+mutable struct Corpus{X,Y,Z}
     x::X
     y::Y
-    info::I
-    z::Any
-    encoded_at::Int
+    z::Z
 end
-
-Corpus(x, y, info) = Corpus(x, y, info, nothing, -1)
 
 Functors.@leaf Corpus
 
-function _keys(m::ModernNCAModel, corpus::Corpus, ps, st)
-    round = corpus.info[:nrounds]
-    if corpus.z === nothing || corpus.encoded_at != round
-        corpus.z = _encode_all(m, corpus.x, ps, st)
-        corpus.encoded_at = round
+function _attend_keys(m::ModernNCAModel, zq, (z3, zt), (y3, yt))
+    acc = _softmax_acc(zq, m.outsize)
+    if size(z3, 3) > 0
+        @trace track_numbers = false for k in 1:size(z3, 3)
+            acc = _softmax_fold(acc, last(_scores(m, zq, z3[:, :, k])), _targets(m, y3[:, :, k]))
+        end
     end
-    return corpus.z
+    size(zt, 2) == 0 && return acc
+    return _softmax_fold(acc, last(_scores(m, zq, zt)), _targets(m, yt))
 end
 
 """
@@ -207,13 +211,7 @@ corpus, one chunk at a time.
 """
 function (m::ModernNCAModel)((x, corpus)::Tuple{Any,Corpus}, ps, st)
     zq, st = _encode(m, x, ps, st)
-    zk = _keys(m, corpus, ps, st)
-    acc = _softmax_acc(zq, m.outsize)
-    for idx in _chunks(size(zk, 2), m.cfg.corpus_chunk_size)
-        _, s = @views _scores(m, zq, zk[:, idx])
-        acc = _softmax_fold(acc, s, _target_block(m, corpus.y, idx))
-    end
-    p, _ = _softmax_result(acc)
+    p, _ = _softmax_result(_attend_keys(m, zq, corpus.z, corpus.y))
     return _finalize(m, p), st
 end
 
@@ -226,33 +224,33 @@ which has a custom backward.
 """
 function (m::ModernNCAModel)((x, cand_x, cand_y, y)::Tuple{Any,Any,Any,Any}, ps, st)
     zq, st = _encode(m, x, ps, st)
-    p, st, _ = _attend_train(m, zq, vec(y), cand_x, vec(cand_y), ps, st)
+    p, st, _ = _attend_train(m, zq, vec(y), cand_x, cand_y, ps, st)
     return _finalize(m, p), st
 end
 
-_train_targets(m::ModernNCAModel, y, idx) =
-    _target_block(m, _target_layout(m.loss, y), idx)
+_train_targets(m::ModernNCAModel, y) = _targets(m, _target_layout(m.loss, y))
 
 """
-    _attend_train(m, zq, yq, cand_x, cand_y, ps, st) -> (p, st, (lse, sts))
+    _attend_train(m, zq, yq, cand_x, cand_y, ps, st; sts=nothing) -> (p, st, lse)
 
 Online-softmax attention for training. Keys are `zq` itself (diagonal masked)
 followed by `cand_x` encoded chunk by chunk with the current `ps` in train mode.
-Also returns the per-query log-sum-exp and the layer state captured before each
-chunk, which the rrule needs to recompute chunks exactly.
+Also returns the per-query log-sum-exp; `sts`, if given, collects the layer state
+captured before each chunk, which the rrule needs to recompute chunks exactly.
 """
-function _attend_train(m::ModernNCAModel, zq, yq, cand_x, cand_y, ps, st)
+function _attend_train(m::ModernNCAModel, zq, yq, cand_x, cand_y, ps, st; sts=nothing)
     acc = _softmax_acc(zq, m.outsize)
-    acc = _softmax_fold(acc, _scores(m, zq, zq; mask_self=true)[2],
-        _train_targets(m, yq, 1:size(zq, 2)))
-    sts = Any[]
-    for idx in _chunks(size(cand_x, 2), m.cfg.corpus_chunk_size)
-        push!(sts, st)
-        zc, st = _encode(m, cand_x[:, idx], ps, st)
-        acc = _softmax_fold(acc, _scores(m, zq, zc)[2], _train_targets(m, cand_y, idx))
+    acc = _softmax_fold(acc, _scores(m, zq, zq; mask_self=true)[2], _train_targets(m, yq))
+    nfull = size(cand_x, 3)
+    if nfull > 0
+        @trace track_numbers = false checkpointing = Periodic(nfull) for k in 1:nfull
+            sts === nothing || push!(sts, st)
+            zc, st = _encode(m, cand_x[:, :, k], ps, st)
+            acc = _softmax_fold(acc, last(_scores(m, zq, zc)), _train_targets(m, cand_y[:, k]))
+        end
     end
     p, lse = _softmax_result(acc)
-    return p, st, (lse, sts)
+    return p, st, lse
 end
 
 """
@@ -276,26 +274,27 @@ candidate chunks are pulled back through the encoder one at a time.
 """
 function ChainRulesCore.rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(_attend_train),
     m::ModernNCAModel, zq, yq, cand_x, cand_y, ps, st)
-    p, st_out, (lse, sts) = _attend_train(m, zq, yq, cand_x, cand_y, ps, st)
+    sts = Any[]
+    p, st_out, lse = _attend_train(m, zq, yq, cand_x, cand_y, ps, st; sts)
     function attend_train_pullback(Δ)
         dp = unthunk(Δ[1])
         D = sum(p .* dp; dims=1)
 
         d, s = _scores(m, zq, zq; mask_self=true)
-        dS = exp.(s .- lse) .* (_train_targets(m, yq, 1:size(zq, 2))' * dp .- D)
+        dS = exp.(s .- lse) .* (_train_targets(m, yq)' * dp .- D)
         dzq = .+(_score_grads(m, zq, zq, d, dS)...)
 
         dps = ZeroTangent()
-        for (i, idx) in enumerate(_chunks(size(cand_x, 2), m.cfg.corpus_chunk_size))
-            cx = cand_x[:, idx]
-            zc, enc_pb = rrule_via_ad(cfg, p_ -> first(_encode(m, cx, p_, sts[i])), ps)
+        for k in 1:size(cand_x, 3)
+            cx = cand_x[:, :, k]
+            zc, enc_pb = rrule_via_ad(cfg, p_ -> first(_encode(m, cx, p_, sts[k])), ps)
             d, s = _scores(m, zq, zc)
-            dS = exp.(s .- lse) .* (_train_targets(m, cand_y, idx)' * dp .- D)
+            dS = exp.(s .- lse) .* (_train_targets(m, cand_y[:, k])' * dp .- D)
             dq, dk = _score_grads(m, zq, zc, d, dS)
             dzq = dzq .+ dq
             dps = dps + enc_pb(dk)[2]
         end
         return NoTangent(), NoTangent(), dzq, NoTangent(), NoTangent(), NoTangent(), dps, NoTangent()
     end
-    return (p, st_out, (lse, sts)), attend_train_pullback
+    return (p, st_out, lse), attend_train_pullback
 end
