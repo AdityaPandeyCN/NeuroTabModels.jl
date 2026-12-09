@@ -20,7 +20,7 @@ using CategoricalArrays
 """
     ModernNCAConfig(; d_embedding=128, n_blocks=2, d_block=256,
                      dropout=0.1, temperature=1.0, sample_rate=0.8,
-                     corpus_chunk_size=2048, eps=1f-8)
+                     corpus_chunk_size=2048, eps=1f-8, memory_bank=false)
 
 Hyperparameters for ModernNCA. Pass as the `arch` argument to `NeuroTabRegressor`
 or `NeuroTabClassifier`.
@@ -35,6 +35,10 @@ or `NeuroTabClassifier`.
 - `corpus_chunk_size`: keys encoded and attended per chunk, in training and
   inference. This is the memory knob.
 - `eps`: numerical floor under `sqrt` and as a `temperature` lower bound.
+- `memory_bank`: train against stored key embeddings instead of encoding the
+  candidates every step (Wu et al., 2018). Each step encodes only the query batch
+  and refreshes its rows in the bank, so the cost per step no longer grows with the
+  encoder; keys are slightly stale and receive no gradient.
 """
 struct ModernNCAConfig <: Architecture
     d_embedding::Int
@@ -45,16 +49,17 @@ struct ModernNCAConfig <: Architecture
     sample_rate::Float32
     corpus_chunk_size::Int
     eps::Float32
+    memory_bank::Bool
 end
 
 function ModernNCAConfig(;
     d_embedding::Int=128, n_blocks::Int=2, d_block::Int=256,
     dropout::Real=0.1, temperature::Real=1.0, sample_rate::Real=0.8,
-    corpus_chunk_size::Int=2048, eps::Real=1.0f-8,
+    corpus_chunk_size::Int=2048, eps::Real=1.0f-8, memory_bank::Bool=false,
 )
     corpus_chunk_size > 0 || throw(ArgumentError("corpus_chunk_size must be positive"))
     return ModernNCAConfig(d_embedding, n_blocks, d_block, Float32(dropout),
-        Float32(temperature), Float32(sample_rate), corpus_chunk_size, Float32(eps))
+        Float32(temperature), Float32(sample_rate), corpus_chunk_size, Float32(eps), memory_bank)
 end
 
 include("model.jl")
@@ -92,14 +97,16 @@ Models.build_chain(cfg::ModernNCAConfig, embedding; ins, outsize, loss, kwargs..
 """
     ModernNCALoader
 
-Training iterator yielding `((x, cand_x, cand_y, y), y)`. Query rows follow a
+Training iterator yielding `((x, cand, cand_y, y), y)`. Query rows follow a
 shuffled epoch permutation; `n_cand` candidates are resampled every step from
-the complement of the query batch and delivered chunk-major: `cand_x`
-`(ins, chunk, n_cand ÷ chunk)`, `cand_y` `(chunk, n_cand ÷ chunk)`.
+the complement of the query batch and delivered chunk-major: `cand` is
+`(ins, chunk, n_cand ÷ chunk)` features, or `(bank, idx)` with `idx`
+`(chunk, n_cand ÷ chunk)` into the memory bank, and `cand_y` `(chunk, n_cand ÷ chunk)`.
 
 # Arguments
 - `full_x`: feature matrix `(ins, N)`.
 - `full_y`: encoded targets of length `N`.
+- `bank`: [`MemoryBank`](@ref) of key embeddings, or `nothing` to encode candidates.
 - `batchsize`: query rows per step.
 - `n_cand`: candidate rows sampled from the batch complement; a multiple of `chunk`.
 - `chunk`: `corpus_chunk_size`.
@@ -107,9 +114,10 @@ the complement of the query batch and delivered chunk-major: `cand_x`
 - `corpus_dev`: where `full_x`/`full_y` live; index vectors are moved there.
 - `batch_dev`: moves each gathered batch to the training device.
 """
-struct ModernNCALoader{X,Y,R<:AbstractRNG,DC,DB}
+struct ModernNCALoader{X,Y,B,R<:AbstractRNG,DC,DB}
     full_x::X
     full_y::Y
+    bank::B
     batchsize::Int
     n_cand::Int
     chunk::Int
@@ -118,9 +126,42 @@ struct ModernNCALoader{X,Y,R<:AbstractRNG,DC,DB}
     batch_dev::DB
 end
 
+"""
+    MemoryBank(z, rows, model, write!)
+
+Key embeddings `z` `(d_embedding, N)` for every training row, on the training device.
+`rows` are the rows of the last query batch; `write!` re-encodes them in test mode with
+the updated parameters after the step and stores the result.
+"""
+mutable struct MemoryBank{Z,R,M,W}
+    z::Z
+    rows::R
+    model::M
+    write!::W
+end
+
+function _write_bank!(z, rows, m::ModernNCAModel, x, ps, st)
+    z[:, rows] = first(_encode(m, x, ps, st))
+    return nothing
+end
+
 function _gather(l::ModernNCALoader, idx)
     idx = l.corpus_dev(idx)
     return l.full_x[:, idx], l.full_y[idx]
+end
+
+function _candidates(l::ModernNCALoader{<:Any,<:Any,Nothing}, idx)
+    x, y = _gather(l, vec(idx))
+    return reshape(x, size(x, 1), size(idx)...), reshape(y, size(idx))
+end
+_candidates(l::ModernNCALoader, idx) = (l.bank.z, idx), reshape(l.full_y[l.corpus_dev(vec(idx))], size(idx))
+
+Models.after_step!(::ModernNCALoader{<:Any,<:Any,Nothing}, ::Any, ::Any, ::Any) = nothing
+
+function Models.after_step!(l::ModernNCALoader, ((x, _, _, _), _), ps, st)
+    bank = l.bank
+    bank.write!(bank.z, bank.rows, bank.model, x, ps, Lux.testmode(st))
+    return nothing
 end
 
 Base.length(l::ModernNCALoader) = fld(size(l.full_x, 2), l.batchsize)
@@ -142,18 +183,13 @@ function Base.iterate(l::ModernNCALoader, state=nothing)
     stop = start + l.batchsize - 1
     stop > n && return nothing
 
-    x, y = _gather(l, perm[start:stop])
-
-    if l.n_cand > 0
-        js = sample(l.rng, 1:(n - l.batchsize), l.n_cand; replace=false)
-        cand_x, cand_y = _gather(l, perm[@. ifelse(js < start, js, js + l.batchsize)])
-    else
-        cand_x, cand_y = similar(l.full_x, size(l.full_x, 1), 0), similar(l.full_y, 0)
-    end
-    k = l.n_cand ÷ l.chunk
-    cand_x, cand_y = reshape(cand_x, size(cand_x, 1), l.chunk, k), reshape(cand_y, l.chunk, k)
-    x, cand_x, cand_y, y = l.batch_dev((x, cand_x, cand_y, y))
-    return ((x, cand_x, cand_y, y), y), (perm, stop + 1)
+    rows = perm[start:stop]
+    x, y = _gather(l, rows)
+    js = sample(l.rng, 1:(n - l.batchsize), l.n_cand; replace=false)
+    cand, cand_y = _candidates(l, reshape(perm[@. ifelse(js < start, js, js + l.batchsize)], l.chunk, :))
+    x, cand, cand_y, y = l.batch_dev((x, cand, cand_y, y))
+    l.bank === nothing || (l.bank.rows = l.batch_dev(rows))
+    return ((x, cand, cand_y, y), y), (perm, stop + 1)
 end
 
 """
@@ -216,9 +252,10 @@ group padding, and multiple targets are rejected.
 - `batchsize`
 - `dev`: device
 - `rng`
+- `ps`, `st`: initial parameters and states, used to fill the memory bank.
 """
 function Models.train_dataloader(cfg::ModernNCAConfig, m::NeuroTabModel, ::Any, df;
-    target_name, loss, scalers, batchsize, dev, rng,
+    target_name, loss, scalers, batchsize, dev, rng, ps, st,
     weight_name=nothing, offset_name=nothing, group_name=nothing, backend=:zygote, kwargs...)
     backend in (:zygote, :reactant) ||
         throw(ArgumentError("ModernNCA training supports :zygote or :reactant (got $backend)"))
@@ -239,7 +276,17 @@ function Models.train_dataloader(cfg::ModernNCAConfig, m::NeuroTabModel, ::Any, 
     n_cand = n_cand ÷ chunk * chunk
     # Reactant compiles every eager `getindex` on a device array, so gather on the host there.
     corpus_dev, batch_dev = dev isa Lux.ReactantDevice ? (identity, dev) : (dev, identity)
-    return ModernNCALoader(corpus_dev(cx), corpus_dev(cy), batchsize, n_cand,
+    bank = nothing
+    if cfg.memory_bank
+        st = Lux.testmode(st)
+        corpus, _ = _corpus(m.chain, m.info, dev, ps, st, backend)
+        z3, zt = cpu_device()(corpus.z)
+        z = dev(hcat(reshape(z3, size(z3, 1), :), zt))
+        rows0, x0 = batch_dev(collect(1:batchsize)), batch_dev(cx[:, 1:batchsize])
+        bank = MemoryBank(z, rows0, m.chain,
+            Models.compile_fn(Val(backend), _write_bank!, z, rows0, m.chain, x0, ps, st))
+    end
+    return ModernNCALoader(corpus_dev(cx), corpus_dev(cy), bank, batchsize, n_cand,
         chunk, rng, corpus_dev, batch_dev)
 end
 

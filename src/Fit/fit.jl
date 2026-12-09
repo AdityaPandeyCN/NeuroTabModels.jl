@@ -132,7 +132,7 @@ function init(
     data = Models.train_dataloader(
         config.arch, m, data, df;
         feature_names, target_name, weight_name, offset_name, group_name,
-        loss, scalers, batchsize, dev, rng, backend=config.backend)
+        loss, scalers, batchsize, dev, rng, backend=config.backend, ps, st)
     opt = OptimiserChain(NAdam(config.lr), WeightDecay(config.wd))
     ts = Training.TrainState(m.chain, ps, st, opt)
 
@@ -258,6 +258,7 @@ function fit_iter!(m, cache)
     ad_backend = cache[:ad_backend]
     for d in cache[:data]
         _, loss, _, ts = _single_train_step!(m.info[:backend], ad_backend, m.loss, d, ts)
+        Models.after_step!(cache[:data], d, ts.parameters, ts.states)
     end
     # Reactant device buffers are released by Julia finalizers. Since `ConcreteRArray`s
     # are tiny host objects, Julia's GC is not triggered by device memory pressure and

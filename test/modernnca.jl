@@ -18,9 +18,10 @@ end
     features = names(df, r"x")
 
     # n_blocks=1 puts BatchNorm under tracing; chunk=7 gives multi-chunk loops and a corpus tail.
-    arch = NeuroTabModels.ModernNCAConfig(;
-        d_embedding=8, n_blocks=1, d_block=8, dropout=0.0, sample_rate=0.5, corpus_chunk_size=7)
-    for backend in (:zygote, :reactant)
+    for backend in (:zygote, :reactant), memory_bank in (false, true)
+        arch = NeuroTabModels.ModernNCAConfig(;
+            d_embedding=8, n_blocks=1, d_block=8, dropout=0.0, sample_rate=0.5,
+            corpus_chunk_size=7, memory_bank)
         learner = NeuroTabRegressor(arch;
             embedding_config=NeuroTabModels.LinearEmbeddings(; d_embedding=2),
             nrounds=5, early_stopping_rounds=5, batchsize=16,
@@ -49,7 +50,8 @@ end
     @test_throws ArgumentError NeuroTabModels.ModernNCAConfig(; corpus_chunk_size=0)
     @test_throws ArgumentError arch(; ins=4, outsize=2, loss=NeuroTabModels.Losses.GaussianMLE())
     fitted = NeuroTabModels.Models.NeuroTabModel(mse, arch(; ins=4, outsize=1, loss=mse), Dict{Symbol,Any}())
-    kw = (; feature_names=features, target_name=:y, loss=mse, scalers=nothing, batchsize=8, dev=identity, rng)
+    kw = (; feature_names=features, target_name=:y, loss=mse, scalers=nothing, batchsize=8, dev=identity, rng,
+        ps=nothing, st=nothing)
     for bad in ((; weight_name=:w), (; offset_name=:o), (; group_name=:g), (; backend=:enzyme),
         (; target_name=[:y, :x1]))
         @test_throws ArgumentError NeuroTabModels.Models.train_dataloader(
@@ -83,7 +85,7 @@ end
 
     # Candidates arrive chunk-major and without repeats.
     loader = modernnca.ModernNCALoader(
-        randn(rng, Float32, 3, 20), randn(rng, Float32, 20), 4, 10, 5, rng, identity, identity)
+        randn(rng, Float32, 3, 20), randn(rng, Float32, 20), nothing, 4, 10, 5, rng, identity, identity)
     (_, cand_x, _, _), _ = first(loader)
     @test size(cand_x) == (3, 5, 2)
     @test size(unique(reshape(cand_x, 3, :); dims=2), 2) == 10

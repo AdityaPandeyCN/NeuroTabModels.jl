@@ -153,6 +153,13 @@ Per-architecture hook run before each eval pass with the round's parameters.
 prepare_eval!(::Any, ::Any, ::Any, ::Any) = nothing
 
 """
+    after_step!(data, batch, ps, st)
+
+Per-architecture hook run after each training step on `batch` with the updated parameters.
+"""
+after_step!(::Any, ::Any, ::Any, ::Any) = nothing
+
+"""
     NeuroTabModel
 
 The object containing the model and associated metadata.

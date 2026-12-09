@@ -143,6 +143,10 @@ At every step the loader needs `floor(sample_rate * (N - B))` different rows, pi
 
 The first six are the paper's hyperparameters. Three of the defaults here differ from the paper's default configuration, as shown. `corpus_chunk_size` trades memory for speed: a smaller value lowers peak memory, a larger value runs fewer and bigger matrix products.
 
+## The memory bank
+
+Encoding every candidate in train mode, and pulling the gradient back through each one, is where a training step spends its time once the encoder is more than a linear layer. `memory_bank=true` trades exactness for speed in the way Wu et al. (2018) did to run NCA on ImageNet: a stored embedding is kept for every training row, the candidates of a step are read from that store instead of being encoded, and after the step the rows of the query batch are re-encoded in test mode with the updated parameters and written back. A step then encodes only the batch, and the backward reaches the encoder only through the queries. The stored keys lag the parameters by up to one epoch, so the result is not the paper's model; check its accuracy on your data before relying on it. Evaluation and inference are unchanged, since they encode the reference set afresh.
+
 ## Numerical safeguards
 
 These do not appear in the model's formulas. They keep the arithmetic well behaved.
@@ -176,6 +180,7 @@ One difference in scope. FlashAttention is also a fast GPU kernel, written to re
 - T. Dao. *FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning.* 2023. arXiv:2307.08691
 - M. Milakov, N. Gimelshein. *Online normalizer calculation for softmax.* 2018. arXiv:1805.02867
 - M. N. Rabe, C. Staats. *Self-attention Does Not Need O(n²) Memory.* 2021. arXiv:2112.05682
+- Z. Wu, A. A. Efros, S. X. Yu. *Improving Generalization via Scalable Neighborhood Component Analysis.* ECCV 2018. arXiv:1808.04699
 
 ## Summary
 

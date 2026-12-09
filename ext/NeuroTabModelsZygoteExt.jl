@@ -4,8 +4,8 @@ using ChainRulesCore: ChainRulesCore, RuleConfig, HasReverseMode, NoTangent, Zer
     rrule_via_ad, unthunk
 using Lux: AutoZygote
 using NeuroTabModels
-using NeuroTabModels.Models.ModernNCA: ModernNCAModel, _attend_train, _encode, _scores,
-    _temperature, _train_targets
+using NeuroTabModels.Models.ModernNCA: ModernNCAModel, _attend_train, _encode, _nchunks,
+    _scores, _temperature, _train_targets
 using Zygote
 
 import NeuroTabModels.Fit: get_ad_backend
@@ -24,6 +24,13 @@ function _score_grads(m::ModernNCAModel, q, k, d, dS)
     return k * G .- q .* sum(G; dims=1), q * G' .- k .* sum(G; dims=2)'
 end
 
+# Chunk keys and their pullback to `ps`; memory-bank embeddings carry no parameter gradient.
+function _chunk_keys(cfg, m::ModernNCAModel, cand::AbstractArray, k, ps, st)
+    ck = cand[:, :, k]
+    return rrule_via_ad(cfg, p_ -> first(_encode(m, ck, p_, st)), ps)
+end
+_chunk_keys(_, ::ModernNCAModel, (z, idx)::Tuple, k, _, _) = z[:, idx[:, k]], _ -> (nothing, ZeroTangent())
+
 """
     ChainRulesCore.rrule(::typeof(_attend_train), ...)
 
@@ -32,9 +39,9 @@ block is recomputed, `dS = P ∘ (Yᵀ dp − D)` with `D = rowsum(p ∘ dp)`, a
 candidate chunks are pulled back through the encoder one at a time.
 """
 function ChainRulesCore.rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(_attend_train),
-    m::ModernNCAModel, zq, yq, cand_x, cand_y, ps, st)
+    m::ModernNCAModel, zq, yq, cand, cand_y, ps, st)
     sts = Any[]
-    p, st_out, lse = _attend_train(m, zq, yq, cand_x, cand_y, ps, st; sts)
+    p, st_out, lse = _attend_train(m, zq, yq, cand, cand_y, ps, st; sts)
     function attend_train_pullback(Δ)
         dp = unthunk(Δ[1])
         D = sum(p .* dp; dims=1)
@@ -44,9 +51,8 @@ function ChainRulesCore.rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(_atten
         dzq = .+(_score_grads(m, zq, zq, d, dS)...)
 
         dps = ZeroTangent()
-        for k in 1:size(cand_x, 3)
-            cx = cand_x[:, :, k]
-            zc, enc_pb = rrule_via_ad(cfg, p_ -> first(_encode(m, cx, p_, sts[k])), ps)
+        for k in 1:_nchunks(cand)
+            zc, enc_pb = _chunk_keys(cfg, m, cand, k, ps, sts[k])
             d, s = _scores(m, zq, zc)
             dS = exp.(s .- lse) .* (_train_targets(m, cand_y[:, k])' * dp .- D)
             dq, dk = _score_grads(m, zq, zc, d, dS)

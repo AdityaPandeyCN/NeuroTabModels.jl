@@ -216,36 +216,44 @@ function (m::ModernNCAModel)((x, corpus)::Tuple{Any,Corpus}, ps, st)
 end
 
 """
-    (m::ModernNCAModel)((x, cand_x, cand_y, y), ps, st)
+    (m::ModernNCAModel)((x, cand, cand_y, y), ps, st)
 
 Training forward: the query batch attends over `[itself (self-masked); candidates]`.
-Candidates are encoded and attended per chunk inside [`_attend_train`](@ref),
-which has a custom backward.
+Candidates are encoded (or taken from the memory bank) and attended per chunk
+inside [`_attend_train`](@ref), which has a custom backward.
 """
-function (m::ModernNCAModel)((x, cand_x, cand_y, y)::Tuple{Any,Any,Any,Any}, ps, st)
+function (m::ModernNCAModel)((x, cand, cand_y, y)::Tuple{Any,Any,Any,Any}, ps, st)
     zq, st = _encode(m, x, ps, st)
-    p, st, _ = _attend_train(m, zq, vec(y), cand_x, cand_y, ps, st)
+    p, st, _ = _attend_train(m, zq, vec(y), cand, cand_y, ps, st)
     return _finalize(m, p), st
 end
 
 _train_targets(m::ModernNCAModel, y) = _targets(m, _target_layout(m.loss, y))
 
+# Candidates are chunk-major features to encode, or `(bank, idx)` whose stored embeddings are
+# gathered per chunk inside the step so the bank never leaves the device.
+_nchunks(cand::AbstractArray) = size(cand, 3)
+_nchunks((_, idx)::Tuple) = size(idx, 2)
+_chunk_keys(m::ModernNCAModel, cand::AbstractArray, k, ps, st) = _encode(m, cand[:, :, k], ps, st)
+_chunk_keys(::ModernNCAModel, (z, idx)::Tuple, k, _, st) = z[:, idx[:, k]], st
+
 """
-    _attend_train(m, zq, yq, cand_x, cand_y, ps, st; sts=nothing) -> (p, st, lse)
+    _attend_train(m, zq, yq, cand, cand_y, ps, st; sts=nothing) -> (p, st, lse)
 
 Online-softmax attention for training. Keys are `zq` itself (diagonal masked)
-followed by `cand_x` encoded chunk by chunk with the current `ps` in train mode.
-Also returns the per-query log-sum-exp; `sts`, if given, collects the layer state
-captured before each chunk, which the rrule needs to recompute chunks exactly.
+followed by `cand` chunk by chunk: features encoded with the current `ps` in train
+mode, or memory-bank embeddings gathered by index. Also returns the per-query
+log-sum-exp; `sts`, if given, collects the layer state captured before each chunk,
+which the rrule needs to recompute chunks exactly.
 """
-function _attend_train(m::ModernNCAModel, zq, yq, cand_x, cand_y, ps, st; sts=nothing)
+function _attend_train(m::ModernNCAModel, zq, yq, cand, cand_y, ps, st; sts=nothing)
     acc = _softmax_acc(zq, m.outsize)
     acc = _softmax_fold(acc, _scores(m, zq, zq; mask_self=true)[2], _train_targets(m, yq))
-    nfull = size(cand_x, 3)
+    nfull = _nchunks(cand)
     if nfull > 0
         @trace track_numbers = false checkpointing = Periodic(nfull) for k in 1:nfull
             sts === nothing || push!(sts, st)
-            zc, st = _encode(m, cand_x[:, :, k], ps, st)
+            zc, st = _chunk_keys(m, cand, k, ps, st)
             acc = _softmax_fold(acc, last(_scores(m, zq, zc)), _train_targets(m, cand_y[:, k]))
         end
     end
