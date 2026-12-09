@@ -12,8 +12,6 @@ using Lux: Functors
 using ReactantCore: @trace, Periodic
 using LuxCore
 using NNlib: relu
-using ChainRulesCore: ChainRulesCore, RuleConfig, HasReverseMode, NoTangent, ZeroTangent,
-    rrule_via_ad, unthunk
 using Random: randperm, AbstractRNG
 using StatsBase: sample
 using DataFrames: AbstractDataFrame
