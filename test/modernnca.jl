@@ -18,9 +18,9 @@ end
     features = names(df, r"x")
 
     # n_blocks=1 puts BatchNorm under tracing; chunk=7 gives multi-chunk loops and a corpus tail.
-    arch = NeuroTabModels.ModernNCAConfig(;
-        d_embedding=8, n_blocks=1, d_block=8, dropout=0.0, sample_rate=0.5, corpus_chunk_size=7)
-    for backend in (:zygote, :reactant)
+    for backend in (:zygote, :reactant), distance in (:euclidean, :cosine)
+        arch = NeuroTabModels.ModernNCAConfig(; d_embedding=8, n_blocks=1, d_block=8, dropout=0.0,
+            sample_rate=0.5, distance, corpus_chunk_size=7)
         learner = NeuroTabRegressor(arch;
             embedding_config=NeuroTabModels.LinearEmbeddings(; d_embedding=2),
             nrounds=5, early_stopping_rounds=5, batchsize=16,
@@ -64,9 +64,9 @@ end
         (NeuroTabModels.Losses.MSE(), 1, n -> randn(rng, Float32, n)),
         (NeuroTabModels.Losses.LogLoss(), 1, n -> Float32.(rand(rng, 0:1, n))),
         (NeuroTabModels.Losses.MLogLoss(), 5, n -> UInt32.(rand(rng, 1:5, n))),
-    )
+    ), distance in (:euclidean, :cosine)
         model = NeuroTabModels.ModernNCAConfig(;
-            d_embedding=16, n_blocks=0, corpus_chunk_size=777)(
+            d_embedding=16, n_blocks=0, distance, corpus_chunk_size=777)(
             ; ins=16, outsize, loss)
         ps, st = Lux.setup(rng, model)
         st = Lux.testmode(st)
@@ -79,6 +79,7 @@ end
         chunked, _ = model((x, corpus), ps, st)
         zq, _ = modernnca._encode(model, x, ps, st)
         @test chunked ≈ dense_nca(model, zq, corpus.z, y) rtol=1f-4
+        distance == :cosine && @test vec(sum(abs2, zq; dims=1)) ≈ ones(Float32, 64) rtol=1f-4
     end
 
     # Candidates arrive chunk-major and without repeats.

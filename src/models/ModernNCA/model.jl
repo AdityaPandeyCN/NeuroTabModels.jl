@@ -1,3 +1,7 @@
+# Distance between encoded rows, chosen by `ModernNCAConfig.distance`.
+struct Euclidean end
+struct Cosine end
+
 """
     ModernNCAModel
 
@@ -6,10 +10,11 @@ embedding lives inside the model (rather than in front of it as for other
 architectures) because reference rows must go through the same pipeline as
 queries.
 """
-struct ModernNCAModel{E,B,L<:LossType} <: LuxCore.AbstractLuxContainerLayer{(:embedding, :backbone)}
+struct ModernNCAModel{E,B,M,L<:LossType} <: LuxCore.AbstractLuxContainerLayer{(:embedding, :backbone)}
     embedding::E
     backbone::B
     cfg::ModernNCAConfig
+    metric::M
     outsize::Int
     loss::L
 end
@@ -34,7 +39,8 @@ end
 function _build_model(cfg, embedding, ins, outsize, loss)
     loss isa Union{MSE,MAE,Huber,LogLoss,MLogLoss} ||
         throw(ArgumentError("ModernNCA does not support $(nameof(typeof(loss)))"))
-    return ModernNCAModel(embedding, _backbone(cfg, ins), cfg, Int(outsize), loss)
+    metric = cfg.distance === :cosine ? Cosine() : Euclidean()
+    return ModernNCAModel(embedding, _backbone(cfg, ins), cfg, metric, Int(outsize), loss)
 end
 
 _temperature(m::ModernNCAModel) = max(m.cfg.temperature, m.cfg.eps)
@@ -48,16 +54,18 @@ end
 _stack(y::AbstractVector, chunk::Int) = _stack(reshape(y, 1, :), chunk)
 
 """
-    _pairwise_dist(q, k, ϵ) -> Matrix
+    _pairwise_dist(metric, q, k, ϵ) -> Matrix
 
-`(num_keys, batch)` Euclidean distances between `q` `(d, batch)` and `k`
-`(d, num_keys)`, via ‖q‖² + ‖k‖² − 2qᵀk so the only heavy operation is one GEMM.
+`(num_keys, batch)` distances between `q` `(d, batch)` and `k` `(d, num_keys)`.
+Euclidean via ‖q‖² + ‖k‖² − 2qᵀk so the only heavy operation is one GEMM; cosine
+distance `1 − kᵀq` of the unit vectors [`_encode`](@ref) produces.
 """
-function _pairwise_dist(q::AbstractMatrix, k::AbstractMatrix, ϵ::Float32)
+function _pairwise_dist(::Euclidean, q::AbstractMatrix, k::AbstractMatrix, ϵ::Float32)
     q2 = sum(abs2, q; dims=1)
     k2 = sum(abs2, k; dims=1)
     return sqrt.(max.(0.0f0, k2' .+ q2 .- 2.0f0 .* (k' * q)) .+ ϵ)
 end
+_pairwise_dist(::Cosine, q::AbstractMatrix, k::AbstractMatrix, ::Float32) = 1.0f0 .- k' * q
 
 _diag_inf(i, j, d) = ifelse(i == j, typemax(typeof(d)), d)
 _mask_diag(d::AbstractMatrix) =
@@ -72,7 +80,7 @@ Distances `d` and scores `s = -d / temperature`, both `(num_keys, batch)`.
 because the backward needs it.
 """
 function _scores(m::ModernNCAModel, q, k; mask_self::Bool=false)
-    d = _pairwise_dist(q, k, m.cfg.eps)
+    d = _pairwise_dist(m.metric, q, k, m.cfg.eps)
     return d, -(mask_self ? _mask_diag(d) : d) ./ _temperature(m)
 end
 
@@ -148,15 +156,19 @@ function _softmax_result(acc)
     return numerator ./ denominator, running_max .+ log.(denominator)
 end
 
+_normalize(::Euclidean, z, ::Float32) = z
+_normalize(::Cosine, z, ϵ::Float32) = z ./ sqrt.(sum(abs2, z; dims=1) .+ ϵ)
+
 """
     _encode(m, x, ps, st) -> (z, st)
 
-Embedding then backbone. Returns `z` `(d_embedding, batch)` and the new state.
+Embedding then backbone, L2-normalised per row for the cosine metric. Returns `z`
+`(d_embedding, batch)` and the new state.
 """
 function _encode(m::ModernNCAModel, x, ps, st)
     x, st_embedding = m.embedding(x, ps.embedding, st.embedding)
     z, st_backbone = m.backbone(x, ps.backbone, st.backbone)
-    return z, (embedding=st_embedding, backbone=st_backbone)
+    return _normalize(m.metric, z, m.cfg.eps), (embedding=st_embedding, backbone=st_backbone)
 end
 
 """

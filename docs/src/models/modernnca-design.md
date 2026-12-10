@@ -137,11 +137,12 @@ At every step the loader needs `floor(sample_rate * (N - B))` different rows, pi
 | block hidden width | `d_block` | 256 | 512 | width inside each block |
 | dropout | `dropout` | 0.1 | 0.1 | inside each block |
 | temperature $T$ | `temperature` | 1.0 | 1 | how sharply close rows are favoured |
+| distance | `distance` | `:euclidean` | Euclidean | `:euclidean` or `:cosine` (ablation in the paper's Appendix B.2) |
 | sampling rate | `sample_rate` | 0.8 | 0.5 | share of the other rows used as candidates per step |
 | not in the paper | `corpus_chunk_size` | 2048 | | candidates per block. Changes memory, not results |
 | not in the paper | `eps` | 1e-8 | | numerical safety only |
 
-The first six are the paper's hyperparameters. Three of the defaults here differ from the paper's default configuration, as shown. `corpus_chunk_size` trades memory for speed: a smaller value lowers peak memory, a larger value runs fewer and bigger matrix products.
+The first seven are the paper's hyperparameters. Three of the defaults here differ from the paper's default configuration, as shown. `corpus_chunk_size` trades memory for speed: a smaller value lowers peak memory, a larger value runs fewer and bigger matrix products.
 
 ## Numerical safeguards
 
@@ -163,7 +164,7 @@ The online softmax update itself is from Milakov and Gimelshein. Rabe and Staats
 
 What is specific to this work:
 
-- The scores are negative Euclidean distances between learned vectors, not dot products, so the backward through the score is different.
+- The scores are negative distances between learned vectors, not dot products, so the backward through the score is different. The distance is Euclidean by default; `distance = :cosine` normalises the encoder output to unit length and uses the cosine distance, which the paper's ablation (Appendix B.2) finds best for classification and tied with Euclidean for regression.
 - The candidates are not fixed inputs. They are produced by the encoder, so the backward also has to pass through the encoder for every block, with the layer state saved so that BatchNorm and dropout repeat exactly.
 - The self-exclusion mask and the per-step candidate sampling of ModernNCA are handled inside the block method.
 

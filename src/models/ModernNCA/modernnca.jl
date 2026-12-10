@@ -20,7 +20,7 @@ using CategoricalArrays
 """
     ModernNCAConfig(; d_embedding=128, n_blocks=2, d_block=256,
                      dropout=0.1, temperature=1.0, sample_rate=0.8,
-                     corpus_chunk_size=2048, eps=1f-8)
+                     distance=:euclidean, corpus_chunk_size=2048, eps=1f-8)
 
 Hyperparameters for ModernNCA. Pass as the `arch` argument to `NeuroTabRegressor`
 or `NeuroTabClassifier`.
@@ -30,6 +30,9 @@ or `NeuroTabClassifier`.
 - `n_blocks`, `d_block`: number and hidden width of MLP blocks after the linear layer.
 - `dropout`: dropout rate inside each block; skipped when `<= 0`.
 - `temperature`: softmax temperature on negative pairwise distances.
+- `distance`: `:euclidean` (the paper's default) or `:cosine`, which L2-normalises the
+  encoder output and scores by cosine distance. Cosine scores span `[-2/T, 0]`, so
+  `temperature` must be retuned with it (TALENT searches 1e-5 to 1).
 - `sample_rate`: fraction of the batch complement sampled as candidates per
   training step (Stochastic Neighborhood Sampling). `1.0` uses the full complement.
 - `corpus_chunk_size`: keys encoded and attended per chunk, in training and
@@ -43,6 +46,7 @@ struct ModernNCAConfig <: Architecture
     dropout::Float32
     temperature::Float32
     sample_rate::Float32
+    distance::Symbol
     corpus_chunk_size::Int
     eps::Float32
 end
@@ -50,11 +54,13 @@ end
 function ModernNCAConfig(;
     d_embedding::Int=128, n_blocks::Int=2, d_block::Int=256,
     dropout::Real=0.1, temperature::Real=1.0, sample_rate::Real=0.8,
-    corpus_chunk_size::Int=2048, eps::Real=1.0f-8,
+    distance::Symbol=:euclidean, corpus_chunk_size::Int=2048, eps::Real=1.0f-8,
 )
     corpus_chunk_size > 0 || throw(ArgumentError("corpus_chunk_size must be positive"))
+    distance in (:euclidean, :cosine) ||
+        throw(ArgumentError("distance must be :euclidean or :cosine (got :$distance)"))
     return ModernNCAConfig(d_embedding, n_blocks, d_block, Float32(dropout),
-        Float32(temperature), Float32(sample_rate), corpus_chunk_size, Float32(eps))
+        Float32(temperature), Float32(sample_rate), distance, corpus_chunk_size, Float32(eps))
 end
 
 include("model.jl")

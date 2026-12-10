@@ -4,8 +4,8 @@ using ChainRulesCore: ChainRulesCore, RuleConfig, HasReverseMode, NoTangent, Zer
     rrule_via_ad, unthunk
 using Lux: AutoZygote
 using NeuroTabModels
-using NeuroTabModels.Models.ModernNCA: ModernNCAModel, _attend_train, _encode, _scores,
-    _temperature, _train_targets
+using NeuroTabModels.Models.ModernNCA: ModernNCAModel, Euclidean, Cosine, _attend_train, _encode,
+    _scores, _temperature, _train_targets
 using Zygote
 
 import NeuroTabModels.Fit: get_ad_backend
@@ -15,13 +15,18 @@ get_ad_backend(::Val{:zygote}) = AutoZygote()
 """
     _score_grads(m, q, k, d, dS) -> (dq, dk)
 
-Gradients of `s = -d/T`, `d = sqrt(‖q-k‖² + ε)` given `dS` `(num_keys, batch)`,
-using ∂d/∂q = (q-k)/d. The `max(0, ·)` clamp in `_pairwise_dist` is treated as
-inactive.
+Gradients of `s = -d/T` given `dS` `(num_keys, batch)`. Euclidean: `d = sqrt(‖q-k‖² + ε)`
+with ∂d/∂q = (q-k)/d, the `max(0, ·)` clamp in `_pairwise_dist` treated as inactive.
+Cosine: `d = 1 − kᵀq` with ∂d/∂q = −k; the normalisation is part of `_encode`.
 """
-function _score_grads(m::ModernNCAModel, q, k, d, dS)
+_score_grads(m::ModernNCAModel, q, k, d, dS) = _score_grads(m.metric, m, q, k, d, dS)
+function _score_grads(::Euclidean, m::ModernNCAModel, q, k, d, dS)
     G = dS ./ (d .* _temperature(m))
     return k * G .- q .* sum(G; dims=1), q * G' .- k .* sum(G; dims=2)'
+end
+function _score_grads(::Cosine, m::ModernNCAModel, q, k, _, dS)
+    G = dS ./ _temperature(m)
+    return k * G, q * G'
 end
 
 """
