@@ -216,36 +216,37 @@ function (m::ModernNCAModel)((x, corpus)::Tuple{Any,Corpus}, ps, st)
 end
 
 """
-    (m::ModernNCAModel)((x, cand_x, cand_y, y), ps, st)
+    (m::ModernNCAModel)((x, cand, cand_y, y), ps, st)
 
 Training forward: the query batch attends over `[itself (self-masked); candidates]`.
-Candidates are encoded and attended per chunk inside [`_attend_train`](@ref),
-which has a custom backward.
+Candidates `cand = (cand_x, idx)` are gathered, encoded and attended per chunk
+inside [`_attend_train`](@ref), which has a custom backward.
 """
-function (m::ModernNCAModel)((x, cand_x, cand_y, y)::Tuple{Any,Any,Any,Any}, ps, st)
+function (m::ModernNCAModel)((x, cand, cand_y, y)::Tuple{Any,Any,Any,Any}, ps, st)
     zq, st = _encode(m, x, ps, st)
-    p, st, _ = _attend_train(m, zq, vec(y), cand_x, cand_y, ps, st)
+    p, st, _ = _attend_train(m, zq, vec(y), cand, cand_y, ps, st)
     return _finalize(m, p), st
 end
 
 _train_targets(m::ModernNCAModel, y) = _targets(m, _target_layout(m.loss, y))
 
 """
-    _attend_train(m, zq, yq, cand_x, cand_y, ps, st; sts=nothing) -> (p, st, lse)
+    _attend_train(m, zq, yq, (cand_x, idx), cand_y, ps, st; sts=nothing) -> (p, st, lse)
 
 Online-softmax attention for training. Keys are `zq` itself (diagonal masked)
-followed by `cand_x` encoded chunk by chunk with the current `ps` in train mode.
+followed by the columns `idx[:, k]` of `cand_x`, gathered and encoded chunk by chunk
+with the current `ps` in train mode, so only the indices leave the host each step.
 Also returns the per-query log-sum-exp; `sts`, if given, collects the layer state
 captured before each chunk, which the rrule needs to recompute chunks exactly.
 """
-function _attend_train(m::ModernNCAModel, zq, yq, cand_x, cand_y, ps, st; sts=nothing)
+function _attend_train(m::ModernNCAModel, zq, yq, (cand_x, idx), cand_y, ps, st; sts=nothing)
     acc = _softmax_acc(zq, m.outsize)
     acc = _softmax_fold(acc, _scores(m, zq, zq; mask_self=true)[2], _train_targets(m, yq))
-    nfull = size(cand_x, 3)
+    nfull = size(idx, 2)
     if nfull > 0
         @trace track_numbers = false checkpointing = Periodic(nfull) for k in 1:nfull
             sts === nothing || push!(sts, st)
-            zc, st = _encode(m, cand_x[:, :, k], ps, st)
+            zc, st = _encode(m, cand_x[:, idx[:, k]], ps, st)
             acc = _softmax_fold(acc, last(_scores(m, zq, zc)), _train_targets(m, cand_y[:, k]))
         end
     end

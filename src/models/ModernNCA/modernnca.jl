@@ -20,7 +20,7 @@ using CategoricalArrays
 """
     ModernNCAConfig(; d_embedding=128, n_blocks=2, d_block=256,
                      dropout=0.1, temperature=1.0, sample_rate=0.8,
-                     corpus_chunk_size=2048, eps=1f-8)
+                     corpus_chunk_size=16384, eps=1f-8)
 
 Hyperparameters for ModernNCA. Pass as the `arch` argument to `NeuroTabRegressor`
 or `NeuroTabClassifier`.
@@ -50,7 +50,7 @@ end
 function ModernNCAConfig(;
     d_embedding::Int=128, n_blocks::Int=2, d_block::Int=256,
     dropout::Real=0.1, temperature::Real=1.0, sample_rate::Real=0.8,
-    corpus_chunk_size::Int=2048, eps::Real=1.0f-8,
+    corpus_chunk_size::Int=16384, eps::Real=1.0f-8,
 )
     corpus_chunk_size > 0 || throw(ArgumentError("corpus_chunk_size must be positive"))
     return ModernNCAConfig(d_embedding, n_blocks, d_block, Float32(dropout),
@@ -92,35 +92,34 @@ Models.build_chain(cfg::ModernNCAConfig, embedding; ins, outsize, loss, kwargs..
 """
     ModernNCALoader
 
-Training iterator yielding `((x, cand_x, cand_y, y), y)`. Query rows follow a
+Training iterator yielding `((x, cand, cand_y, y), y)`. Query rows follow a
 shuffled epoch permutation; `n_cand` candidates are resampled every step from
-the complement of the query batch and delivered chunk-major: `cand_x`
-`(ins, chunk, n_cand ÷ chunk)`, `cand_y` `(chunk, n_cand ÷ chunk)`.
+the complement of the query batch and delivered chunk-major as `cand = (cand_x, idx)`:
+the features of the whole corpus on the training device and the sampled columns
+`idx` `(chunk, n_cand ÷ chunk)`, gathered chunk by chunk inside the training step.
+`cand_y` is `(chunk, n_cand ÷ chunk)`.
 
 # Arguments
-- `full_x`: feature matrix `(ins, N)`.
+- `full_x`: feature matrix `(ins, N)`, where query rows are gathered.
 - `full_y`: encoded targets of length `N`.
+- `cand_x`: `full_x` on the training device.
 - `batchsize`: query rows per step.
 - `n_cand`: candidate rows sampled from the batch complement; a multiple of `chunk`.
 - `chunk`: `corpus_chunk_size`.
 - `rng`: sampler for the epoch permutation and candidate indices.
 - `corpus_dev`: where `full_x`/`full_y` live; index vectors are moved there.
-- `batch_dev`: moves each gathered batch to the training device.
+- `batch_dev`: moves each batch to the training device.
 """
-struct ModernNCALoader{X,Y,R<:AbstractRNG,DC,DB}
+struct ModernNCALoader{X,Y,XD,R<:AbstractRNG,DC,DB}
     full_x::X
     full_y::Y
+    cand_x::XD
     batchsize::Int
     n_cand::Int
     chunk::Int
     rng::R
     corpus_dev::DC
     batch_dev::DB
-end
-
-function _gather(l::ModernNCALoader, idx)
-    idx = l.corpus_dev(idx)
-    return l.full_x[:, idx], l.full_y[idx]
 end
 
 Base.length(l::ModernNCALoader) = fld(size(l.full_x, 2), l.batchsize)
@@ -142,18 +141,13 @@ function Base.iterate(l::ModernNCALoader, state=nothing)
     stop = start + l.batchsize - 1
     stop > n && return nothing
 
-    x, y = _gather(l, perm[start:stop])
-
-    if l.n_cand > 0
-        js = sample(l.rng, 1:(n - l.batchsize), l.n_cand; replace=false)
-        cand_x, cand_y = _gather(l, perm[@. ifelse(js < start, js, js + l.batchsize)])
-    else
-        cand_x, cand_y = similar(l.full_x, size(l.full_x, 1), 0), similar(l.full_y, 0)
-    end
-    k = l.n_cand ÷ l.chunk
-    cand_x, cand_y = reshape(cand_x, size(cand_x, 1), l.chunk, k), reshape(cand_y, l.chunk, k)
-    x, cand_x, cand_y, y = l.batch_dev((x, cand_x, cand_y, y))
-    return ((x, cand_x, cand_y, y), y), (perm, stop + 1)
+    rows = l.corpus_dev(perm[start:stop])
+    x, y = l.full_x[:, rows], l.full_y[rows]
+    js = sample(l.rng, 1:(n - l.batchsize), l.n_cand; replace=false)
+    idx = reshape(perm[@. ifelse(js < start, js, js + l.batchsize)], l.chunk, :)
+    cand_y = reshape(l.full_y[l.corpus_dev(vec(idx))], size(idx))
+    x, idx, cand_y, y = l.batch_dev((x, idx, cand_y, y))
+    return ((x, (l.cand_x, idx), cand_y, y), y), (perm, stop + 1)
 end
 
 """
@@ -237,9 +231,11 @@ function Models.train_dataloader(cfg::ModernNCAConfig, m::NeuroTabModel, ::Any, 
              max(Int(floor(cfg.sample_rate * pool)), 1)
     chunk = clamp(n_cand, 1, cfg.corpus_chunk_size)
     n_cand = n_cand ÷ chunk * chunk
-    # Reactant compiles every eager `getindex` on a device array, so gather on the host there.
+    # Reactant compiles every eager `getindex` on a device array, so the small query gather
+    # stays on the host there; candidates are gathered by index inside the compiled step.
     corpus_dev, batch_dev = dev isa Lux.ReactantDevice ? (identity, dev) : (dev, identity)
-    return ModernNCALoader(corpus_dev(cx), corpus_dev(cy), batchsize, n_cand,
+    full_x = corpus_dev(cx)
+    return ModernNCALoader(full_x, corpus_dev(cy), batch_dev(full_x), batchsize, n_cand,
         chunk, rng, corpus_dev, batch_dev)
 end
 

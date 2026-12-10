@@ -49,11 +49,11 @@ Here $T$ is a temperature. A small $T$ makes the model listen only to the very c
 
 Done directly, the math above needs a table of distances with one row per batch item and one column per candidate. That table has $B \times N$ entries. In training it has to be kept for the backward pass too.
 
-| Batch $B$ | Candidates $N$ | Full table (`Float32`) | One block, `corpus_chunk_size = 2048` |
+| Batch $B$ | Candidates $N$ | Full table (`Float32`) | One block, `corpus_chunk_size = 16384` |
 |---|---|---|---|
-| 1024 | 100 000 | 0.4 GB | 8 MB |
-| 1024 | 1 000 000 | 4 GB | 8 MB |
-| 1024 | 10 000 000 | 40 GB | 8 MB |
+| 1024 | 100 000 | 0.4 GB | 64 MB |
+| 1024 | 1 000 000 | 4 GB | 64 MB |
+| 1024 | 10 000 000 | 40 GB | 64 MB |
 
 Several tables of that size exist at once: distances, exponentials, weights, and their gradients. So the direct method fails long before the last line. ModernNCA has to look at the whole training set for every prediction, which makes this the one thing keeping it away from large datasets.
 
@@ -138,7 +138,7 @@ At every step the loader needs `floor(sample_rate * (N - B))` different rows, pi
 | dropout | `dropout` | 0.1 | 0.1 | inside each block |
 | temperature $T$ | `temperature` | 1.0 | 1 | how sharply close rows are favoured |
 | sampling rate | `sample_rate` | 0.8 | 0.5 | share of the other rows used as candidates per step |
-| not in the paper | `corpus_chunk_size` | 2048 | | candidates per block. Changes memory, not results |
+| not in the paper | `corpus_chunk_size` | 16384 | | candidates per block. Changes memory, not results |
 | not in the paper | `eps` | 1e-8 | | numerical safety only |
 
 The first six are the paper's hyperparameters. Three of the defaults here differ from the paper's default configuration, as shown. `corpus_chunk_size` trades memory for speed: a smaller value lowers peak memory, a larger value runs fewer and bigger matrix products.

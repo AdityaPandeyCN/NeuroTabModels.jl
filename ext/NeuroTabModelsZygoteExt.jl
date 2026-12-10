@@ -32,9 +32,9 @@ block is recomputed, `dS = P ∘ (Yᵀ dp − D)` with `D = rowsum(p ∘ dp)`, a
 candidate chunks are pulled back through the encoder one at a time.
 """
 function ChainRulesCore.rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(_attend_train),
-    m::ModernNCAModel, zq, yq, cand_x, cand_y, ps, st)
+    m::ModernNCAModel, zq, yq, (cand_x, idx), cand_y, ps, st)
     sts = Any[]
-    p, st_out, lse = _attend_train(m, zq, yq, cand_x, cand_y, ps, st; sts)
+    p, st_out, lse = _attend_train(m, zq, yq, (cand_x, idx), cand_y, ps, st; sts)
     function attend_train_pullback(Δ)
         dp = unthunk(Δ[1])
         D = sum(p .* dp; dims=1)
@@ -44,8 +44,8 @@ function ChainRulesCore.rrule(cfg::RuleConfig{>:HasReverseMode}, ::typeof(_atten
         dzq = .+(_score_grads(m, zq, zq, d, dS)...)
 
         dps = ZeroTangent()
-        for k in 1:size(cand_x, 3)
-            cx = cand_x[:, :, k]
+        for k in 1:size(idx, 2)
+            cx = cand_x[:, idx[:, k]]
             zc, enc_pb = rrule_via_ad(cfg, p_ -> first(_encode(m, cx, p_, sts[k])), ps)
             d, s = _scores(m, zq, zc)
             dS = exp.(s .- lse) .* (_train_targets(m, cand_y[:, k])' * dp .- D)

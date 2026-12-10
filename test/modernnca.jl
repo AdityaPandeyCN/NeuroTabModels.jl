@@ -81,12 +81,13 @@ end
         @test chunked ≈ dense_nca(model, zq, corpus.z, y) rtol=1f-4
     end
 
-    # Candidates arrive chunk-major and without repeats.
-    loader = modernnca.ModernNCALoader(
-        randn(rng, Float32, 3, 20), randn(rng, Float32, 20), 4, 10, 5, rng, identity, identity)
-    (_, cand_x, _, _), _ = first(loader)
-    @test size(cand_x) == (3, 5, 2)
-    @test size(unique(reshape(cand_x, 3, :); dims=2), 2) == 10
+    # Candidate indices arrive chunk-major, without repeats and outside the query batch.
+    full_x = randn(rng, Float32, 3, 20)
+    loader = modernnca.ModernNCALoader(full_x, randn(rng, Float32, 20), full_x, 4, 10, 5, rng, identity, identity)
+    ((_, (cand_x, idx), _, _), _), (perm, _) = iterate(loader)
+    @test cand_x === full_x
+    @test size(idx) == (5, 2) && allunique(idx)
+    @test isempty(intersect(idx, perm[1:4]))
 
     # Device moves of a batch leave the corpus in place.
     corpus = modernnca.Corpus(randn(rng, Float32, 3, 4), randn(rng, Float32, 1, 4), randn(rng, Float32, 2, 4))
