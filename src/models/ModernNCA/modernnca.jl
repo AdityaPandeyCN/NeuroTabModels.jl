@@ -9,10 +9,9 @@ import ...Data: feature_matrix
 
 using Lux
 using Lux: Functors
+using ReactantCore: @trace, Periodic
 using LuxCore
 using NNlib: relu
-using ChainRulesCore: ChainRulesCore, RuleConfig, HasReverseMode, NoTangent, ZeroTangent,
-    rrule_via_ad, unthunk
 using Random: randperm, AbstractRNG
 using StatsBase: sample
 using DataFrames: AbstractDataFrame
@@ -95,23 +94,33 @@ Models.build_chain(cfg::ModernNCAConfig, embedding; ins, outsize, loss, kwargs..
 
 Training iterator yielding `((x, cand_x, cand_y, y), y)`. Query rows follow a
 shuffled epoch permutation; `n_cand` candidates are resampled every step from
-the complement of the query batch. The corpus lives on device.
+the complement of the query batch and delivered chunk-major: `cand_x`
+`(ins, chunk, n_cand ÷ chunk)`, `cand_y` `(chunk, n_cand ÷ chunk)`.
 
 # Arguments
-- `full_x`: feature matrix `(ins, N)` on device.
+- `full_x`: feature matrix `(ins, N)`.
 - `full_y`: encoded targets of length `N`.
 - `batchsize`: query rows per step.
-- `n_cand`: candidate rows sampled from the batch complement.
+- `n_cand`: candidate rows sampled from the batch complement; a multiple of `chunk`.
+- `chunk`: `corpus_chunk_size`.
 - `rng`: sampler for the epoch permutation and candidate indices.
-- `dev`: device for index tensors.
+- `corpus_dev`: where `full_x`/`full_y` live; index vectors are moved there.
+- `batch_dev`: moves each gathered batch to the training device.
 """
-struct ModernNCALoader{X,Y,R<:AbstractRNG,D}
+struct ModernNCALoader{X,Y,R<:AbstractRNG,DC,DB}
     full_x::X
     full_y::Y
     batchsize::Int
     n_cand::Int
+    chunk::Int
     rng::R
-    dev::D
+    corpus_dev::DC
+    batch_dev::DB
+end
+
+function _gather(l::ModernNCALoader, idx)
+    idx = l.corpus_dev(idx)
+    return l.full_x[:, idx], l.full_y[idx]
 end
 
 Base.length(l::ModernNCALoader) = fld(size(l.full_x, 2), l.batchsize)
@@ -133,16 +142,17 @@ function Base.iterate(l::ModernNCALoader, state=nothing)
     stop = start + l.batchsize - 1
     stop > n && return nothing
 
-    bidx = l.dev(perm[start:stop])
-    x, y = l.full_x[:, bidx], l.full_y[bidx]
+    x, y = _gather(l, perm[start:stop])
 
     if l.n_cand > 0
         js = sample(l.rng, 1:(n - l.batchsize), l.n_cand; replace=false)
-        cidx = l.dev(perm[@. ifelse(js < start, js, js + l.batchsize)])
-        cand_x, cand_y = l.full_x[:, cidx], l.full_y[cidx]
+        cand_x, cand_y = _gather(l, perm[@. ifelse(js < start, js, js + l.batchsize)])
     else
         cand_x, cand_y = similar(l.full_x, size(l.full_x, 1), 0), similar(l.full_y, 0)
     end
+    k = l.n_cand ÷ l.chunk
+    cand_x, cand_y = reshape(cand_x, size(cand_x, 1), l.chunk, k), reshape(cand_y, l.chunk, k)
+    x, cand_x, cand_y, y = l.batch_dev((x, cand_x, cand_y, y))
     return ((x, cand_x, cand_y, y), y), (perm, stop + 1)
 end
 
@@ -191,9 +201,10 @@ end
     Models.train_dataloader(cfg::ModernNCAConfig, ...)
 
 Build `ModernNCALoader` and stash the raw corpus on `m.info[:nca_ref]`.
-`n_cand = floor(sample_rate × (N − batchsize))`. `sample_rate ≥ 1` uses the
-full complement; `batchsize == N` gives `n_cand = 0`. Only the Zygote backend
-is supported. Weights, offsets, and group padding are rejected.
+`n_cand = floor(sample_rate × (N − batchsize))`, rounded down to a multiple of
+the chunk `min(n_cand, corpus_chunk_size)`. `sample_rate ≥ 1` uses the full
+complement; `batchsize == N` gives `n_cand = 0`. Backends: `:zygote` and `:reactant`. Weights, offsets,
+group padding, and multiple targets are rejected.
 
 # Arguments
 - `cfg`: ModernNCA config.
@@ -209,12 +220,13 @@ is supported. Weights, offsets, and group padding are rejected.
 function Models.train_dataloader(cfg::ModernNCAConfig, m::NeuroTabModel, ::Any, df;
     target_name, loss, scalers, batchsize, dev, rng,
     weight_name=nothing, offset_name=nothing, group_name=nothing, backend=:zygote, kwargs...)
-    backend == :zygote ||
-        throw(ArgumentError("ModernNCA training supports only the Zygote backend (got $backend)"))
+    backend in (:zygote, :reactant) ||
+        throw(ArgumentError("ModernNCA training supports :zygote or :reactant (got $backend)"))
     for (val, name) in
         ((weight_name, :weight_name), (offset_name, :offset_name), (group_name, :group_name))
         isnothing(val) || throw(ArgumentError("ModernNCA does not support `$name`"))
     end
+    target_name isa Symbol || throw(ArgumentError("ModernNCA does not support multiple targets"))
     cx, cy = build_corpus(df, m.info[:features], target_name, loss, scalers)
     m.info[:nca_ref] = (cx=cx, cy=cy)
     n = size(cx, 2)
@@ -223,53 +235,77 @@ function Models.train_dataloader(cfg::ModernNCAConfig, m::NeuroTabModel, ::Any, 
     n_cand = pool == 0 ? 0 :
              cfg.sample_rate >= 1.0f0 ? pool :
              max(Int(floor(cfg.sample_rate * pool)), 1)
-    return ModernNCALoader(dev(cx), dev(cy), batchsize, n_cand, rng, dev)
+    chunk = clamp(n_cand, 1, cfg.corpus_chunk_size)
+    n_cand = n_cand ÷ chunk * chunk
+    # Reactant compiles every eager `getindex` on a device array, so gather on the host there.
+    corpus_dev, batch_dev = dev isa Lux.ReactantDevice ? (identity, dev) : (dev, identity)
+    return ModernNCALoader(corpus_dev(cx), corpus_dev(cy), batchsize, n_cand,
+        chunk, rng, corpus_dev, batch_dev)
 end
 
-function _corpus(m::ModernNCAModel, info, dev)
-    ref = info[:nca_ref]
-    return Corpus(dev(ref.cx), _target_layout(m.loss, dev(ref.cy)), info)
+function _corpus(m::ModernNCAModel, info, dev, ps, st, backend)
+    ref, chunk = info[:nca_ref], m.cfg.corpus_chunk_size
+    x, y = dev(_stack(ref.cx, chunk)), dev(_stack(_target_layout(m.loss, ref.cy), chunk))
+    encode = Models.compile_fn(Val(backend), _encode_all, m, x, ps, st)
+    return Corpus(x, y, encode(m, x, ps, st)), encode
+end
+
+struct CorpusBatches{D,C,E}
+    data::D
+    corpus::C
+    encode::E
+end
+
+Base.length(b::CorpusBatches) = length(b.data)
+
+function Base.iterate(b::CorpusBatches, state...)
+    next = iterate(b.data, state...)
+    next === nothing && return nothing
+    d, s = next
+    return ((d[1], b.corpus), Base.tail(d)...), s
 end
 
 """
     Models.eval_dataloader(m::ModernNCAModel, info, data, dev, ps, st)
 
 Attach a [`Corpus`](@ref) to every eval batch `(x, y, ...)`; the encoding
-refreshes per round.
+refreshes per round through `Models.prepare_eval!`.
 
 # Arguments
 - `m`: ModernNCA model.
-- `info`: fit metadata; must contain `:nca_ref` and `:nrounds`.
+- `info`: fit metadata; must contain `:nca_ref` and `:backend`.
 - `data`: default eval iterator of `(x, y, ...)`.
 - `dev`: device.
-- `ps`, `st`: unused; encoding happens on the first forward of the round.
+- `ps`, `st`: parameters and states for the initial encoding.
 """
-function Models.eval_dataloader(m::ModernNCAModel, info, data, dev, ::Any, ::Any)
-    corpus = _corpus(m, info, dev)
-    return Iterators.map(d -> ((d[1], corpus), Base.tail(d)...), data)
+function Models.eval_dataloader(m::ModernNCAModel, info, data, dev, ps, st)
+    corpus, encode = _corpus(m, info, dev, ps, st, info[:backend])
+    return CorpusBatches(data, corpus, encode)
+end
+
+function Models.prepare_eval!(m::ModernNCAModel, b::CorpusBatches, ps, st)
+    b.corpus.z = b.encode(m, b.corpus.x, ps, st)
+    return nothing
 end
 
 """
     Models.infer_dataloader(m::ModernNCAModel, info, data, dev, ps, st)
 
-Attach a [`Corpus`](@ref) to every inference batch; it is encoded once, on the
-first batch. With `grouped=true`, preserve each batch's row mask. Reactant is
-rejected.
+Attach a [`Corpus`](@ref) encoded once here to every inference batch. With
+`grouped=true`, preserve each batch's row mask.
 
 # Arguments
 - `m`: ModernNCA model.
-- `info`: fit metadata; must contain `:nca_ref` and `:nrounds`.
+- `info`: fit metadata; must contain `:nca_ref`.
 - `data`: default inference iterator.
 - `dev`: device.
-- `ps`, `st`: unused; encoding happens on the first forward.
-- `backend`: AD backend; `:reactant` throws.
+- `ps`, `st`: parameters and (test-mode) states used to encode the corpus.
+- `backend`: AD backend; `:reactant` compiles the corpus encoding.
 - `grouped`: if `true`, keep each batch's row mask.
 """
-function Models.infer_dataloader(m::ModernNCAModel, info, data, dev, ::Any, ::Any;
+function Models.infer_dataloader(m::ModernNCAModel, info, data, dev, ps, st;
     backend=:zygote, grouped::Bool=false)
-    backend == :reactant &&
-        throw(ArgumentError("ModernNCA does not support the Reactant backend"))
-    corpus = _corpus(m, info, dev)
+    corpus, _ = _corpus(m, info, dev, ps, st, backend)
     return grouped ?
            Iterators.map(d -> ((d[1], corpus), d[2]), data) :
            Iterators.map(x -> (x, corpus), data)

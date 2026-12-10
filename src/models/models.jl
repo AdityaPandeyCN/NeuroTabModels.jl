@@ -128,6 +128,13 @@ batch with extra inputs (e.g. a candidate corpus). Dispatched on
 infer_dataloader(::Any, ::Any, data, ::Any, ::Any, ::Any; kwargs...) = data
 
 """
+    compile_fn(::Val{backend}, f, args...) -> callable
+
+`f` compiled for `args` on ahead-of-time backends; `f` itself elsewhere.
+"""
+compile_fn(::Val, f, args...) = f
+
+"""
     eval_dataloader(chain, info, data, dev, ps, st)
 
 Per-architecture hook: return the per-batch iterator the eval `CallBack` should
@@ -137,6 +144,13 @@ forward pass matches the training/inference signature. Dispatched on
 `typeof(m.chain)`.
 """
 eval_dataloader(::Any, ::Any, data, ::Any, ::Any, ::Any) = data
+
+"""
+    prepare_eval!(chain, data, ps, st)
+
+Per-architecture hook run before each eval pass with the round's parameters.
+"""
+prepare_eval!(::Any, ::Any, ::Any, ::Any) = nothing
 
 """
     NeuroTabModel
