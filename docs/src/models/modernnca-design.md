@@ -105,6 +105,8 @@ The term $\hat{p}^{\top} g$ is one number per batch row and is computed once. Ev
 
 The batch's own block is treated the same way, with its diagonal set to $-\infty$. That gives a weight of exactly zero in both the forward and the backward, which is how a row is kept from looking at itself.
 
+Under Enzyme and Reactant the backward is generated from the forward, so the forward is written to make that backward cheap. The candidate chunks are encoded once and kept, which costs `d_embedding` floats per candidate. The scores are then visited twice: a first pass finds the per-row log-sum-exp with a running max and is excluded from differentiation, and a second pass sums the exponentials shifted by it, plain and weighted by the targets. The shift is a constant for the gradient, so the result is the exact softmax gradient, and the reverse pass differentiates plain sums instead of the running-max updates of the online softmax.
+
 ### Candidate sampling
 
 At every step the loader needs `floor(sample_rate * (N - B))` different rows, picked at random from the rows outside the current batch. The batch is a window of consecutive positions in a shuffled order. `ModernNCALoader` draws that many numbers from `1:(N - B)` and adds $B$ to any number at or after the start of the window. This skips the batch without building a mask of length $N$. With `sample_rate = 1` all other rows are used.

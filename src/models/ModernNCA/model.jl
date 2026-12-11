@@ -242,25 +242,62 @@ end
 
 _train_targets(m::ModernNCAModel, y) = _targets(m, _target_layout(m.loss, y))
 
+# Identity here; the Enzyme extension makes it `ignore_derivatives`, so under Enzyme and
+# Reactant the log-sum-exp pass of `_attend_train` gets no reverse pass.
+_nograd(x) = x
+
+"""
+    _lse(m, zq, zc, sq) -> lse
+
+Per-query log-sum-exp `(1, batch)` of the self scores `sq` and the scores against the
+encoded chunks `zc` `(d_embedding, chunk, nfull)`, with a running max.
+"""
+function _lse(m::ModernNCAModel, zq, zc, sq)
+    running_max = maximum(sq; dims=1)
+    den = sum(exp.(sq .- running_max); dims=1)
+    if size(zc, 3) > 0
+        @trace track_numbers = false for k in 1:size(zc, 3)
+            s = last(_scores(m, zq, zc[:, :, k]))
+            merged = max.(running_max, maximum(s; dims=1))
+            den = den .* exp.(running_max .- merged) .+ sum(exp.(s .- merged); dims=1)
+            running_max = merged
+        end
+    end
+    return running_max .+ log.(den)
+end
+
 """
     _attend_train(m, zq, yq, cand_x, cand_y, ps, st; sts=nothing) -> (p, st, lse)
 
-Online-softmax attention for training. Keys are `zq` itself (diagonal masked)
-followed by `cand_x` encoded chunk by chunk with the current `ps` in train mode.
-Also returns the per-query log-sum-exp; `sts`, if given, collects the layer state
-captured before each chunk, which the rrule needs to recompute chunks exactly.
+Softmax attention for training. Keys are `zq` itself (diagonal masked) followed by the
+chunks `cand_x[:, :, k]`, encoded with the current `ps` in train mode and kept. The
+scores are visited twice: [`_lse`](@ref) finds the per-query log-sum-exp with a running
+max and is kept out of the gradient, then the exponentials shifted by it are summed,
+plain and target-weighted. The shift cancels in `num / den`, so the gradient is the
+exact softmax gradient while the reverse pass differentiates sums instead of the
+running-max updates. `sts`, if given, collects the layer state captured before each
+chunk, which the rrule needs to recompute chunks exactly.
 """
 function _attend_train(m::ModernNCAModel, zq, yq, cand_x, cand_y, ps, st; sts=nothing)
-    acc = _softmax_acc(zq, m.outsize)
-    acc = _softmax_fold(acc, _scores(m, zq, zq; mask_self=true)[2], _train_targets(m, yq))
     nfull = size(cand_x, 3)
+    zc = similar(zq, size(zq, 1), size(cand_x, 2), nfull)
     if nfull > 0
         @trace track_numbers = false checkpointing = Periodic(nfull) for k in 1:nfull
             sts === nothing || push!(sts, st)
-            zc, st = _encode(m, cand_x[:, :, k], ps, st)
-            acc = _softmax_fold(acc, last(_scores(m, zq, zc)), _train_targets(m, cand_y[:, k]))
+            z, st = _encode(m, cand_x[:, :, k], ps, st)
+            zc[:, :, k] = z
         end
     end
-    p, lse = _softmax_result(acc)
-    return p, st, lse
+    sq = last(_scores(m, zq, zq; mask_self=true))
+    lse = _nograd(_lse(m, zq, zc, sq))
+    w = exp.(sq .- lse)
+    den, num = sum(w; dims=1), _train_targets(m, yq) * w
+    if nfull > 0
+        @trace track_numbers = false checkpointing = Periodic(nfull) for k in 1:nfull
+            wk = exp.(last(_scores(m, zq, zc[:, :, k])) .- lse)
+            den = den .+ sum(wk; dims=1)
+            num = num .+ _train_targets(m, cand_y[:, k]) * wk
+        end
+    end
+    return num ./ den, st, lse
 end
