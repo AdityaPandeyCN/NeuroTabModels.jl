@@ -17,10 +17,11 @@ end
     dtrain, deval = df[1:32, :], df[33:end, :]
     features = names(df, r"x")
 
-    # n_blocks=1 puts BatchNorm under tracing; chunk=7 gives multi-chunk loops and a corpus tail.
+    # n_blocks=1 puts BatchNorm under tracing; chunk=7 gives multi-chunk loops and a corpus tail;
+    # the warmup changes the candidate shapes after round 2.
     for backend in (:zygote, :reactant), distance in (:euclidean, :cosine)
         arch = NeuroTabModels.ModernNCAConfig(; d_embedding=8, n_blocks=1, d_block=8, dropout=0.0,
-            sample_rate=0.5, distance, corpus_chunk_size=7)
+            sample_rate=0.5, warmup_rounds=2, warmup_sample_rate=0.25, distance, corpus_chunk_size=7)
         learner = NeuroTabRegressor(arch;
             embedding_config=NeuroTabModels.LinearEmbeddings(; d_embedding=2),
             nrounds=5, early_stopping_rounds=5, batchsize=16,

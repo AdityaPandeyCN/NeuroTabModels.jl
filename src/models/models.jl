@@ -146,6 +146,14 @@ forward pass matches the training/inference signature. Dispatched on
 eval_dataloader(::Any, ::Any, data, ::Any, ::Any, ::Any) = data
 
 """
+    start_round!(chain, data, ts, round) -> (data, ts)
+
+Per-architecture hook run before each training round with the round index (from 0).
+Default returns `data` and `ts` unchanged.
+"""
+start_round!(::Any, data, ts, ::Int) = (data, ts)
+
+"""
     prepare_eval!(chain, data, ps, st)
 
 Per-architecture hook run before each eval pass with the round's parameters.

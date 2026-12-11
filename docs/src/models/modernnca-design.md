@@ -109,6 +109,8 @@ The batch's own block is treated the same way, with its diagonal set to $-\infty
 
 At every step the loader needs `floor(sample_rate * (N - B))` different rows, picked at random from the rows outside the current batch. The batch is a window of consecutive positions in a shuffled order. `ModernNCALoader` draws that many numbers from `1:(N - B)` and adds $B$ to any number at or after the start of the window. This skips the batch without building a mask of length $N$. With `sample_rate = 1` all other rows are used.
 
+Every cost in a training step is linear in the number of candidates. `warmup_rounds` and `warmup_sample_rate` run the first rounds on a small sample and only the later rounds on `sample_rate`, so most of training is cheap and the end is the paper's estimator. The candidate shapes change when the warmup ends, which costs one more Reactant compile.
+
 ## What is exact and what is not
 
 **Exact.** For a given encoder, the block method gives the same prediction and the same gradient as the direct method. It evaluates the same formulas in a different order. The only difference is `Float32` rounding from adding numbers in a different order.
@@ -139,6 +141,7 @@ At every step the loader needs `floor(sample_rate * (N - B))` different rows, pi
 | temperature $T$ | `temperature` | 1.0 | 1 | how sharply close rows are favoured |
 | distance | `distance` | `:euclidean` | Euclidean | `:euclidean` or `:cosine` (ablation in the paper's Appendix B.2) |
 | sampling rate | `sample_rate` | 0.5 | 0.5 | share of the other rows used as candidates per step |
+| not in the paper | `warmup_rounds`, `warmup_sample_rate` | 0, 0.1 | | rounds trained at the lower rate before `sample_rate` applies |
 | not in the paper | `corpus_chunk_size` | 2048 | | candidates per block. Changes memory, not results |
 | not in the paper | `eps` | 1e-8 | | numerical safety only |
 

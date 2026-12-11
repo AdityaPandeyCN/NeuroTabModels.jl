@@ -20,6 +20,7 @@ using CategoricalArrays
 """
     ModernNCAConfig(; d_embedding=128, n_blocks=2, d_block=256,
                      dropout=0.1, temperature=1.0, sample_rate=0.5,
+                     warmup_rounds=0, warmup_sample_rate=0.1,
                      distance=:euclidean, corpus_chunk_size=2048, eps=1f-8)
 
 Hyperparameters for ModernNCA. Pass as the `arch` argument to `NeuroTabRegressor`
@@ -35,6 +36,9 @@ or `NeuroTabClassifier`.
   `temperature` must be retuned with it (TALENT searches 1e-5 to 1).
 - `sample_rate`: fraction of the batch complement sampled as candidates per
   training step (Stochastic Neighborhood Sampling). `1.0` uses the full complement.
+- `warmup_rounds`, `warmup_sample_rate`: the first `warmup_rounds` rounds sample
+  `warmup_sample_rate` instead of `sample_rate`. Step cost is linear in the
+  candidate count, so this makes the early rounds cheap. `0` disables the warmup.
 - `corpus_chunk_size`: keys encoded and attended per chunk, in training and
   inference. This is the memory knob.
 - `eps`: numerical floor under `sqrt` and as a `temperature` lower bound.
@@ -46,6 +50,8 @@ struct ModernNCAConfig <: Architecture
     dropout::Float32
     temperature::Float32
     sample_rate::Float32
+    warmup_rounds::Int
+    warmup_sample_rate::Float32
     distance::Symbol
     corpus_chunk_size::Int
     eps::Float32
@@ -54,13 +60,17 @@ end
 function ModernNCAConfig(;
     d_embedding::Int=128, n_blocks::Int=2, d_block::Int=256,
     dropout::Real=0.1, temperature::Real=1.0, sample_rate::Real=0.5,
+    warmup_rounds::Int=0, warmup_sample_rate::Real=0.1,
     distance::Symbol=:euclidean, corpus_chunk_size::Int=2048, eps::Real=1.0f-8,
 )
     corpus_chunk_size > 0 || throw(ArgumentError("corpus_chunk_size must be positive"))
+    warmup_rounds >= 0 || throw(ArgumentError("warmup_rounds must be non-negative"))
+    0 < warmup_sample_rate <= 1 || throw(ArgumentError("warmup_sample_rate must be in (0, 1]"))
     distance in (:euclidean, :cosine) ||
         throw(ArgumentError("distance must be :euclidean or :cosine (got :$distance)"))
     return ModernNCAConfig(d_embedding, n_blocks, d_block, Float32(dropout),
-        Float32(temperature), Float32(sample_rate), distance, corpus_chunk_size, Float32(eps))
+        Float32(temperature), Float32(sample_rate), warmup_rounds, Float32(warmup_sample_rate),
+        distance, corpus_chunk_size, Float32(eps))
 end
 
 include("model.jl")
@@ -206,11 +216,10 @@ end
 """
     Models.train_dataloader(cfg::ModernNCAConfig, ...)
 
-Build `ModernNCALoader` and stash the raw corpus on `m.info[:nca_ref]`.
-`n_cand = floor(sample_rate × (N − batchsize))`, rounded down to a multiple of
-the chunk `min(n_cand, corpus_chunk_size)`. `sample_rate ≥ 1` uses the full
-complement; `batchsize == N` gives `n_cand = 0`. Backends: `:zygote` and `:reactant`. Weights, offsets,
-group padding, and multiple targets are rejected.
+Build `ModernNCALoader` for round 0 and stash the raw corpus on `m.info[:nca_ref]`.
+The candidate count follows [`_candidates`](@ref) with the round's sample rate.
+Backends: `:zygote` and `:reactant`. Weights, offsets, group padding, and multiple
+targets are rejected.
 
 # Arguments
 - `cfg`: ModernNCA config.
@@ -235,18 +244,44 @@ function Models.train_dataloader(cfg::ModernNCAConfig, m::NeuroTabModel, ::Any, 
     target_name isa Symbol || throw(ArgumentError("ModernNCA does not support multiple targets"))
     cx, cy = build_corpus(df, m.info[:features], target_name, loss, scalers)
     m.info[:nca_ref] = (cx=cx, cy=cy)
-    n = size(cx, 2)
-    batchsize = min(batchsize, n)
-    pool = n - batchsize
-    n_cand = pool == 0 ? 0 :
-             cfg.sample_rate >= 1.0f0 ? pool :
-             max(Int(floor(cfg.sample_rate * pool)), 1)
-    chunk = clamp(n_cand, 1, cfg.corpus_chunk_size)
-    n_cand = n_cand ÷ chunk * chunk
+    batchsize = min(batchsize, size(cx, 2))
+    n_cand, chunk = _candidates(cfg, size(cx, 2) - batchsize, _sample_rate(cfg, 0))
     # Reactant compiles every eager `getindex` on a device array, so gather on the host there.
     corpus_dev, batch_dev = dev isa Lux.ReactantDevice ? (identity, dev) : (dev, identity)
     return ModernNCALoader(corpus_dev(cx), corpus_dev(cy), batchsize, n_cand,
         chunk, rng, corpus_dev, batch_dev)
+end
+
+_sample_rate(cfg::ModernNCAConfig, round::Int) =
+    round < cfg.warmup_rounds ? cfg.warmup_sample_rate : cfg.sample_rate
+
+"""
+    _candidates(cfg, pool, sample_rate) -> (n_cand, chunk)
+
+`n_cand = floor(sample_rate × pool)`, rounded down to a multiple of the chunk
+`min(n_cand, corpus_chunk_size)`. `sample_rate ≥ 1` uses the whole `pool`; an
+empty pool gives `n_cand = 0`.
+"""
+function _candidates(cfg::ModernNCAConfig, pool::Int, sample_rate::Float32)
+    n_cand = pool == 0 ? 0 : sample_rate >= 1.0f0 ? pool : max(Int(floor(sample_rate * pool)), 1)
+    chunk = clamp(n_cand, 1, cfg.corpus_chunk_size)
+    return n_cand ÷ chunk * chunk, chunk
+end
+
+"""
+    Models.start_round!(m::ModernNCAModel, l::ModernNCALoader, ts, round) -> (loader, ts)
+
+Switch the candidate count when the round leaves the warmup. The candidate shapes
+change, so the train state is handed back without its compiled step and Reactant
+compiles the new shapes on the next step.
+"""
+function Models.start_round!(m::ModernNCAModel, l::ModernNCALoader, ts, round::Int)
+    n_cand, chunk = _candidates(m.cfg, size(l.full_x, 2) - l.batchsize, _sample_rate(m.cfg, round))
+    (n_cand, chunk) == (l.n_cand, l.chunk) && return l, ts
+    l = ModernNCALoader(l.full_x, l.full_y, l.batchsize, n_cand, chunk, l.rng, l.corpus_dev, l.batch_dev)
+    ts = Lux.Training.TrainState(nothing, nothing, ts.allocator_cache, ts.model, ts.parameters,
+        ts.states, ts.optimizer, ts.optimizer_state, ts.step)
+    return l, ts
 end
 
 function _corpus(m::ModernNCAModel, info, dev, ps, st, backend)

@@ -254,11 +254,12 @@ function _single_train_step!(::Val{D}, ad_backend, lux_loss, d, ts) where {D}
 end
 
 function fit_iter!(m, cache)
-    ts = cache[:train_state]
+    data, ts = Models.start_round!(m.chain, cache[:data], cache[:train_state], m.info[:nrounds])
     ad_backend = cache[:ad_backend]
-    for d in cache[:data]
+    for d in data
         _, loss, _, ts = _single_train_step!(m.info[:backend], ad_backend, m.loss, d, ts)
     end
+    cache[:data] = data
     # Reactant device buffers are released by Julia finalizers. Since `ConcreteRArray`s
     # are tiny host objects, Julia's GC is not triggered by device memory pressure and
     # dead buffers accumulate in the fixed-size XLA pool until it is exhausted (OOM).
