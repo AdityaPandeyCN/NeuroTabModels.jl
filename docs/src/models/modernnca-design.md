@@ -138,11 +138,11 @@ At every step the loader needs `floor(sample_rate * (N - B))` different rows, pi
 | dropout | `dropout` | 0.1 | 0.1 | inside each block |
 | temperature $T$ | `temperature` | 1.0 | 1 | how sharply close rows are favoured |
 | distance | `distance` | `:euclidean` | Euclidean | `:euclidean` or `:cosine` (ablation in the paper's Appendix B.2) |
-| sampling rate | `sample_rate` | 0.8 | 0.5 | share of the other rows used as candidates per step |
+| sampling rate | `sample_rate` | 0.5 | 0.5 | share of the other rows used as candidates per step |
 | not in the paper | `corpus_chunk_size` | 2048 | | candidates per block. Changes memory, not results |
 | not in the paper | `eps` | 1e-8 | | numerical safety only |
 
-The first seven are the paper's hyperparameters. Three of the defaults here differ from the paper's default configuration, as shown. `corpus_chunk_size` trades memory for speed: a smaller value lowers peak memory, a larger value runs fewer and bigger matrix products.
+The first seven are the paper's hyperparameters. Two of the defaults here differ from the paper's default configuration, as shown. `corpus_chunk_size` trades memory for speed: a smaller value lowers peak memory, a larger value runs fewer and bigger matrix products.
 
 ## Numerical safeguards
 
