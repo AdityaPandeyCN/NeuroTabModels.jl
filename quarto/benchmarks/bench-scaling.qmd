@@ -1,0 +1,97 @@
+---
+title: "Scaling MaskTab"
+engine: julia
+format:
+  gfm:
+    variant: -raw_html
+---
+
+```{julia}
+#| echo: false
+#| output: false
+include(joinpath(@__DIR__, "benchmarks.jl"))
+using CairoMakie
+fits = sort(CSV.read(joinpath(@__DIR__, "scaling.csv"), DataFrame), [:width, :rows, :lr, :seed])
+fits.model = string.(fits.width, " wide, ", fits.layers, " layers")
+# the learning rates tried are the ones on 1M rows with the first seed, and the best one is used everywhere else
+lr_rows, lr_seed = 1_000_000, 1
+tried = fits[(fits.rows .== lr_rows) .& (fits.seed .== lr_seed), :]
+chosen = combine(groupby(tried, :model; sort=false), g -> g[argmin(g.eval_logloss), [:lr]])
+results = sort!(combine(
+    groupby(semijoin(fits, chosen; on=[:model, :lr]), [:model, :heads, :params, :lr, :rows]),
+    nrow => :seeds, :eval_logloss => mean => :eval_logloss,
+    :logloss => mean => :logloss, :logloss => minimum => :low, :logloss => maximum => :high,
+    :accuracy => mean => :accuracy, :best_pass => median => :best_pass, :train_time => (t -> mean(t) / 60) => :minutes,
+), [:params, :rows])
+```
+
+How large should a [MaskTab](../models/masktab.md) model be for a given number of rows? This page fits several model sizes on 100 thousand, 1 million and 10 million rows of the [Higgs data](https://archive.ics.uci.edu/dataset/280/higgs) (28 features, signal vs background), and scores them on the same 500 thousand test rows.
+
+Every fit sees at most 20 million rows: 200 passes over the smallest training set, 20 over the middle one and 2 over the largest. A larger training set therefore costs no more training steps, but the largest models may still be improving when training stops. Training also stops after 20 passes without improvement on the eval set.
+
+Each size uses the best of three learning rates, chosen on 1 million rows with the eval set. The scores are averages over the seeds run. The sweep is in `quarto/benchmarks/scaling.jl`.
+
+This is one dataset with few columns and no missing values, so use it as a starting point rather than a rule.
+
+## Test logloss
+
+Lower is better. Columns are the number of training rows, and the lowest and highest seed are in brackets.
+
+```{julia}
+#| echo: false
+#| output: asis
+digits4(x) = string(round(x; digits=4))
+results.cell = digits4.(results.logloss) .* " (" .* digits4.(results.low) .* " to " .* digits4.(results.high) .* ")"
+wide = unstack(results, :model, :rows, :cell; renamecols=r -> r < 1_000_000 ? "$(r ÷ 1000)K" : "$(r ÷ 1_000_000)M")
+println(pretty_table(String, coalesce.(wide, ""); backend=:markdown, column_labels=names(wide)))
+```
+
+```{julia}
+#| echo: false
+fig = Figure(; size=(720, 420))
+ax = Axis(fig[1, 1]; xlabel="training rows", ylabel="test logloss", xscale=log10, xticks=([1e5, 1e6, 1e7], ["100K", "1M", "10M"]))
+for g in groupby(results, :model; sort=false)
+    scatterlines!(ax, g.rows, g.logloss; label=first(g.model))
+    rangebars!(ax, g.rows, g.low, g.high; whiskerwidth=8)
+end
+axislegend(ax; position=:rt)
+fig
+```
+
+## Best size for each number of rows
+
+The model with the lowest eval logloss. Check the ranges above before paying for a larger model: overlapping ranges mean no clear winner.
+
+```{julia}
+#| echo: false
+#| output: asis
+show_table(df) = println(pretty_table(String, mapcols(c -> eltype(c) <: AbstractFloat ? round.(c; sigdigits=4) : c, df); backend=:markdown, column_labels=names(df)))
+show_table(combine(groupby(results, :rows; sort=true), g -> g[argmin(g.eval_logloss), [:model, :heads, :lr, :logloss, :accuracy, :minutes]]))
+```
+
+## Cost
+
+`best_pass` is the median pass kept; if it is the last one allowed, the model was still improving. Training time is in minutes per fit and leaves out compilation.
+
+```{julia}
+#| echo: false
+#| output: asis
+show_table(select(results, :model, :params, :lr, :rows, :seeds, :best_pass, :accuracy, :minutes))
+```
+
+## Learning rate
+
+Eval logloss of each learning rate tried on 1 million rows. If the best is the lowest or highest tried, a better one may lie outside the range.
+
+```{julia}
+#| echo: false
+#| output: asis
+show_table(select(tried, :model, :lr, :eval_logloss))
+```
+
+```{julia}
+#| echo: false
+#| output: asis
+r = last(fits)
+println("Run on NeuroTabModels ", r.version, " (", r.commit, "), Julia ", r.julia, ", GPU with Zygote.")
+```
