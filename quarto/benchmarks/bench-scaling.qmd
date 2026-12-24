@@ -29,7 +29,7 @@ How large should a [MaskTab](../models/masktab.md) model be for a given number o
 
 Every fit sees at most 20 million rows: 200 passes over the smallest training set, 20 over the middle one and 2 over the largest. A larger training set therefore costs no more training steps, but the largest models may still be improving when training stops. Training also stops after 20 passes without improvement on the eval set.
 
-Each size uses the best of three learning rates, chosen on 1 million rows with the eval set. The scores are averages over the seeds run. The sweep is in `quarto/benchmarks/scaling.jl`.
+Each size uses its best learning rate, chosen on 1 million rows with the eval set. The scores are averages over the seeds run. The sweep is in `quarto/benchmarks/scaling.jl`.
 
 This is one dataset with few columns and no missing values, so use it as a starting point rather than a rule.
 
@@ -81,7 +81,7 @@ show_table(select(results, :model, :params, :lr, :rows, :seeds, :best_pass, :acc
 
 ## Learning rate
 
-Eval logloss of each learning rate tried on 1 million rows. If the best is the lowest or highest tried, a better one may lie outside the range.
+Eval logloss of each learning rate tried on 1 million rows. The rates are 3 times apart, and the search goes on until the best one has a worse one on both sides.
 
 ```{julia}
 #| echo: false

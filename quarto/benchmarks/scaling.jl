@@ -31,11 +31,10 @@ const SIZES = [
 ]
 const SEEDS = 1:3
 
-# Each size tries three learning rates on `LR_ROWS` rows and keeps the best on the eval set. They are
-# centred on 0.001 for width 64 with 4 layers, scaled by 1 / sqrt(relative parameter count) for the
-# other sizes, the rule of the MaskTab paper.
+# Learning rates tried by each size, 3x apart. `k = 0` is 0.003 for width 64 with 4 layers, scaled by
+# 1 / sqrt(relative parameter count) for the other sizes, the rule of the MaskTab paper.
 const LR_ROWS = 1_000_000
-learning_rates(s) = round.(0.001 * sqrt((64^2 * 4) / (s.width^2 * s.layers)) .* (1 / 3, 1, 3); sigdigits=2)
+learning_rate(s, k) = round(0.003 * sqrt((64^2 * 4) / (s.width^2 * s.layers)) * 3.0^k; sigdigits=2)
 
 masktab(s; lr, seed, nrounds) = NeuroTabRegressor(
     MaskTabConfig(; stack_size=s.layers, nheads=s.heads);
@@ -88,8 +87,18 @@ function best_lr(s)
     return r.lr[argmin(r.eval_logloss)]
 end
 
+# try three rates on `LR_ROWS` rows, then go on past the best one while it is the lowest or highest tried
+function search_lr(s)
+    lo, hi = -1, 1
+    try_lr(k) = run_fit(s, LR_ROWS, learning_rate(s, k), first(SEEDS))
+    foreach(try_lr, lo:hi)
+    while best_lr(s) in (learning_rate(s, lo), learning_rate(s, hi))
+        best_lr(s) == learning_rate(s, lo) ? try_lr(lo -= 1) : try_lr(hi += 1)
+    end
+end
+
 # all sizes with the first seed come before the other seeds, so an interrupted sweep still covers the grid
 for seed in SEEDS, s in SIZES
-    seed == first(SEEDS) && foreach(lr -> run_fit(s, LR_ROWS, lr, seed), learning_rates(s))
+    seed == first(SEEDS) && search_lr(s)
     foreach(rows -> run_fit(s, rows, best_lr(s), seed), TRAIN_ROWS)
 end
